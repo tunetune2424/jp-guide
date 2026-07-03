@@ -1,0 +1,95 @@
+name: Diary to LINE
+
+on:
+  push:
+    paths:
+      - "diary/**.md"
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "送信する日記ファイル（例: diary/2026-07-03.md）。空欄なら最新の日記を送信"
+        required: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check secrets
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: |
+          missing=""
+          [ -z "$LINE_CHANNEL_ACCESS_TOKEN" ] && missing="$missing LINE_CHANNEL_ACCESS_TOKEN"
+          [ -z "$LINE_USER_ID" ] && missing="$missing LINE_USER_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::リポジトリの Secrets が未設定です:$missing"
+            echo "Settings → Secrets and variables → Actions から登録してください（README参照）"
+            exit 1
+          fi
+
+      - name: Pick diary files
+        id: pick
+        env:
+          INPUT_FILE: ${{ github.event.inputs.file }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_FILE" ]; then
+              files="$INPUT_FILE"
+            else
+              files=$(ls diary/*.md 2>/dev/null | sort | tail -n 1)
+            fi
+          else
+            before="${{ github.event.before }}"
+            if [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$before" 2>/dev/null; then
+              # 新規ブランチへの初回push: 最新コミットに含まれる日記のみ対象
+              files=$(git show --name-only --pretty=format: HEAD | grep -E '^diary/.*\.md$' || true)
+            else
+              files=$(git diff --name-only --diff-filter=AM "$before" "${{ github.sha }}" | grep -E '^diary/.*\.md$' || true)
+            fi
+          fi
+          if [ -z "$files" ]; then
+            echo "送信対象の日記ファイルがありません"
+          fi
+          {
+            echo "files<<EOF"
+            echo "$files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Send to LINE
+        if: steps.pick.outputs.files != ''
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          FILES: ${{ steps.pick.outputs.files }}
+        run: |
+          set -e
+          fail=0
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if [ ! -f "$f" ]; then
+              echo "::warning::$f が見つかりません（削除された可能性）"
+              continue
+            fi
+            # LINEのテキスト上限は5000文字。余裕を持って本文を切り詰める
+            text=$(head -c 4800 "$f")
+            payload=$(jq -n --arg to "$LINE_USER_ID" --arg text "📖 ${f}"$'\n\n'"${text}" \
+              '{to: $to, messages: [{type: "text", text: $text}]}')
+            code=$(curl -sS -o /tmp/line-resp.json -w '%{http_code}' \
+              -X POST https://api.line.me/v2/bot/message/push \
+              -H "Authorization: Bearer $LINE_CHANNEL_ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$payload")
+            if [ "$code" = "200" ]; then
+              echo "✅ $f をLINEに送信しました"
+            else
+              echo "::error::$f の送信に失敗 (HTTP $code): $(cat /tmp/line-resp.json)"
+              fail=1
+            fi
+          done <<< "$FILES"
+          exit $fail
